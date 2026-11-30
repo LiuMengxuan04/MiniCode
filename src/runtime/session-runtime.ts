@@ -1,11 +1,12 @@
 import { LoopScheduler, parseLoopRequest, type LoopClock } from '../loop/scheduler.js'
+import { nextLoopReminder, nextOrdinaryLoopReminder } from '../loop/context.js'
 import type { PlanManager } from '../plan/manager.js'
 import { GoalManager } from '../goal/manager.js'
 import { GoalController } from '../goal/controller.js'
-import { formatGoal, goalContext } from '../goal/context.js'
+import { formatGoal, nextGoalReminder, nextOrdinaryGoalReminder } from '../goal/context.js'
 import { createGoalTools } from '../tools/goal.js'
 import { ToolRegistry } from '../tool.js'
-import type { AgentTurnResult } from '../types.js'
+import type { AgentTurnResult, ChatMessage } from '../types.js'
 import { TurnRunner, type TurnRequest } from './turn-runner.js'
 
 export class SessionRuntime {
@@ -42,15 +43,15 @@ export class SessionRuntime {
       : this.options.tools
   }
 
-  contextFor(mode?: TurnRequest['mode']): string {
-    if (mode === 'goal') return goalContext(this.goal.manager)
-    if (mode === 'loop') return [
-      '<current_loop>', JSON.stringify(this.loop.getSnapshot()), '</current_loop>',
-      'Execute this recurring prompt once, then return a final. The next run is scheduled after the interval.',
-      'Use the shared Plan if useful. Do not create or update a Goal. Ask the user when input is needed.',
-      'The user can stop this Loop with /loop stop. There is no model-side stop tool in this MVP.',
-    ].join('\n')
+  contextFor(_mode?: TurnRequest['mode']): string {
     return ''
+  }
+
+  reminderFor(mode: TurnRequest['mode'], messages: ChatMessage[]): ChatMessage | undefined {
+    if (mode === 'goal') return nextGoalReminder(messages, this.goal.manager)
+    if (mode === 'loop') return nextLoopReminder(messages, this.loop.getSnapshot())
+    return nextOrdinaryGoalReminder(messages, this.goal.manager)
+      ?? nextOrdinaryLoopReminder(messages, this.loop.getSnapshot())
   }
 
   async submit(content: string): Promise<void> {

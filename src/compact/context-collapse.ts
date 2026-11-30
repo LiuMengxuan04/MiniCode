@@ -1,4 +1,4 @@
-import type { ChatMessage, ModelAdapter } from '../types.js'
+import { isStateReminder, type ChatMessage, type ModelAdapter } from '../types.js'
 import {
   computeContextStats,
   estimateMessagesTokens,
@@ -454,7 +454,8 @@ export function findCollapseCandidate(
 
   let lastUserIndex = -1
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === 'user') {
+    const message = messages[i]!
+    if (message.role === 'user' && !isStateReminder(message.internal)) {
       lastUserIndex = i
       break
     }
@@ -510,7 +511,8 @@ export function findCollapseCandidate(
 function messageToCollapseText(message: ChatMessage): string {
   switch (message.role) {
     case 'user':
-      return `[User]: ${message.content}`
+      if (isStateReminder(message.internal)) return ''
+      return message.internal ? `[Internal (${message.internal})]: ${message.content}` : `[User]: ${message.content}`
     case 'assistant':
     case 'assistant_progress':
       return `[Assistant]: ${message.content}`
@@ -530,7 +532,7 @@ function messageToCollapseText(message: ChatMessage): string {
 }
 
 function messagesToCollapseText(messages: ChatMessage[]): string {
-  return messages.map(messageToCollapseText).join('\n\n')
+  return messages.map(messageToCollapseText).filter(Boolean).join('\n\n')
 }
 
 export function buildContextCollapseSummaryPrompt(conversationText: string): string {

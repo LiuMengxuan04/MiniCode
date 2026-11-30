@@ -11,12 +11,9 @@ import type {
 import type { RuntimeConfig } from './config.js'
 import { resolveMaxOutputTokens } from './utils/context.js'
 import { buildAnthropicSnipBoundaryText } from './compact/snipCompact.js'
-import { abortableDelay, throwIfAborted } from './abort.js'
-import { ModelRequestError } from './utils/errors.js'
-
-const DEFAULT_MAX_RETRIES = 4
-const BASE_RETRY_DELAY_MS = 500
-const MAX_RETRY_DELAY_MS = 8_000
+import { parseAssistantText, postModelRequest } from './model-http.js'
+import { requestChatCompletion } from './chat-completions.js'
+import { throwIfAborted } from './abort.js'
 
 type AnthropicContentBlock =
   | { type: 'text'; text: string }
@@ -34,97 +31,6 @@ type AnthropicUsage = {
   output_tokens?: number
   cache_creation_input_tokens?: number
   cache_read_input_tokens?: number
-}
-
-function getRetryLimit(): number {
-  const value = Number(process.env.MINI_CODE_MAX_RETRIES)
-  if (!Number.isFinite(value) || value < 0) {
-    return DEFAULT_MAX_RETRIES
-  }
-  return Math.floor(value)
-}
-
-function shouldRetryStatus(status: number): boolean {
-  return status === 429 || (status >= 500 && status < 600)
-}
-
-function parseRetryAfterMs(retryAfter: string | null): number | null {
-  if (!retryAfter) return null
-  const asSeconds = Number(retryAfter)
-  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
-    return Math.floor(asSeconds * 1000)
-  }
-
-  const at = Date.parse(retryAfter)
-  if (!Number.isFinite(at)) {
-    return null
-  }
-  return Math.max(0, at - Date.now())
-}
-
-function getRetryDelayMs(attempt: number, retryAfterMs: number | null): number {
-  if (retryAfterMs !== null) {
-    return retryAfterMs
-  }
-  const base = Math.min(
-    BASE_RETRY_DELAY_MS * Math.pow(2, Math.max(0, attempt - 1)),
-    MAX_RETRY_DELAY_MS,
-  )
-  const jitter = Math.random() * 0.25 * base
-  return Math.floor(base + jitter)
-}
-
-async function readJsonBody(response: Response): Promise<unknown> {
-  const text = await response.text()
-  if (!text.trim()) {
-    return {}
-  }
-  try {
-    return JSON.parse(text)
-  } catch {
-    return { error: { message: text.trim() } }
-  }
-}
-
-function extractErrorMessage(data: unknown, status: number): string {
-  if (typeof data === 'string' && data.trim()) {
-    return data.trim()
-  }
-
-  if (
-    typeof data === 'object' &&
-    data !== null &&
-    'error' in data &&
-    typeof data.error === 'object' &&
-    data.error !== null &&
-    'message' in data.error &&
-    typeof data.error.message === 'string' &&
-    data.error.message.trim()
-  ) {
-    return data.error.message.trim()
-  }
-
-  if (
-    typeof data === 'object' &&
-    data !== null &&
-    'error' in data &&
-    typeof data.error === 'string' &&
-    data.error.trim()
-  ) {
-    return data.error.trim()
-  }
-
-  if (
-    typeof data === 'object' &&
-    data !== null &&
-    'message' in data &&
-    typeof data.message === 'string' &&
-    data.message.trim()
-  ) {
-    return data.message.trim()
-  }
-
-  return `Model request failed: ${status}`
 }
 
 function isTextBlock(block: AnthropicContentBlock): block is Extract<AnthropicContentBlock, {
@@ -147,44 +53,41 @@ function isThinkingBlock(block: AnthropicContentBlock): block is ProviderThinkin
   return block.type === 'thinking' || block.type === 'redacted_thinking'
 }
 
-function parseAssistantText(content: string): {
-  content: string
-  kind?: 'final' | 'progress'
-} {
-  const trimmed = content.trim()
-  if (!trimmed) {
-    return { content: '' }
+function toTextBlock(text: string): AnthropicContentBlock {
+  return { type: 'text', text }
+}
+
+const CACHE_CONTROL = { type: 'ephemeral' as const }
+
+function isCacheableBlock(block: AnthropicContentBlock): boolean {
+  return (isTextBlock(block) && block.text.length > 0)
+    || block.type === 'tool_use' || block.type === 'tool_result'
+}
+
+/** Keep the previous user boundary while writing the latest one, with at most two marks. */
+function withMessageCacheBreakpoints(messages: AnthropicMessage[]): AnthropicMessage[] {
+  const selected = new Set<number>()
+  for (let i = messages.length - 1; i >= 0 && selected.size < 2; i--) {
+    if (messages[i].role === 'user') selected.add(i)
   }
-
-  const markers: Array<{
-    prefix: string
-    kind: 'final' | 'progress'
-  }> = [
-    { prefix: '<final>', kind: 'final' },
-    { prefix: '[FINAL]', kind: 'final' },
-    { prefix: '<progress>', kind: 'progress' },
-    { prefix: '[PROGRESS]', kind: 'progress' },
-  ]
-
-  for (const marker of markers) {
-    if (trimmed.startsWith(marker.prefix)) {
-      const rawContent = trimmed.slice(marker.prefix.length).trim()
-      const closingTag =
-        marker.kind === 'progress'
-          ? /<\/progress>/gi
-          : /<\/final>/gi
-      return {
-        content: rawContent.replace(closingTag, '').trim(),
-        kind: marker.kind,
+  if (selected.size === 0) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].content.some(isCacheableBlock)) {
+        selected.add(i)
+        break
       }
     }
   }
-
-  return { content: trimmed }
-}
-
-function toTextBlock(text: string): AnthropicContentBlock {
-  return { type: 'text', text }
+  return messages.map((message, i) => {
+    if (!selected.has(i)) return message
+    for (let j = message.content.length - 1; j >= 0; j--) {
+      if (isCacheableBlock(message.content[j])) {
+        return { ...message, content: message.content.map((block, index) =>
+          index === j ? { ...block, cache_control: CACHE_CONTROL } : block) }
+      }
+    }
+    return message
+  })
 }
 
 function normalizeAnthropicUsage(usage: AnthropicUsage | undefined): ProviderUsage | undefined {
@@ -198,6 +101,7 @@ function normalizeAnthropicUsage(usage: AnthropicUsage | undefined): ProviderUsa
   if (totalTokens <= 0) return undefined
   return {
     inputTokens,
+    ...(usage.cache_read_input_tokens !== undefined ? { cachedInputTokens: usage.cache_read_input_tokens } : {}),
     outputTokens,
     totalTokens,
     source: 'anthropic',
@@ -298,7 +202,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
   return { system, messages: converted }
 }
 
-export class AnthropicModelAdapter implements ModelAdapter {
+export class HttpModelAdapter implements ModelAdapter {
   constructor(
     private readonly tools: ToolRegistry,
     private readonly getRuntimeConfig: () => Promise<RuntimeConfig>,
@@ -310,6 +214,9 @@ export class AnthropicModelAdapter implements ModelAdapter {
   ) {
     throwIfAborted(options.signal)
     const runtime = await this.getRuntimeConfig()
+    if (new URL(runtime.baseUrl).pathname.replace(/\/$/, '').endsWith('/chat/completions')) {
+      return requestChatCompletion(runtime, messages, options.tools ?? this.tools.list(), options.signal)
+    }
     const payload = toAnthropicMessages(messages)
     const url = `${runtime.baseUrl.replace(/\/$/, '')}/v1/messages`
     const maxOutputTokens = resolveMaxOutputTokens(
@@ -328,56 +235,27 @@ export class AnthropicModelAdapter implements ModelAdapter {
       headers['x-api-key'] = runtime.apiKey
     }
 
+    const tools = options.tools ?? this.tools.list()
     const requestBody = {
       model: runtime.model,
-      system: payload.system,
-      messages: payload.messages,
-      tools: (options.tools ?? this.tools.list()).map(tool => ({
+      system: payload.system.length > 0
+        ? [{ type: 'text', text: payload.system, cache_control: CACHE_CONTROL }]
+        : undefined,
+      messages: withMessageCacheBreakpoints(payload.messages),
+      tools: tools.map((tool, index) => ({
         name: tool.name,
         description: tool.description,
         input_schema: tool.inputSchema,
+        ...(index === tools.length - 1 ? { cache_control: CACHE_CONTROL } : {}),
       })),
       max_tokens: maxOutputTokens,
     }
 
-    const maxRetries = getRetryLimit()
-    let response: Response | null = null
-    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-        signal: options.signal,
-      })
-      if (response.ok) {
-        break
-      }
-      if (!shouldRetryStatus(response.status) || attempt >= maxRetries) {
-        break
-      }
-      const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
-      await abortableDelay(
-        getRetryDelayMs(attempt + 1, retryAfterMs),
-        options.signal,
-      )
-    }
-
-    if (!response) {
-      throw new Error('Model request failed before receiving a response')
-    }
-
-    const data = (await readJsonBody(response)) as {
+    const data = await postModelRequest(url, headers, requestBody, options.signal) as {
       stop_reason?: string
       content?: AnthropicContentBlock[]
       usage?: AnthropicUsage
       error?: { message?: string }
-    }
-
-    if (!response.ok) {
-      throw new ModelRequestError(
-        extractErrorMessage(data, response.status),
-        response.status,
-      )
     }
 
     const toolCalls: ToolCall[] = []
@@ -444,3 +322,6 @@ export class AnthropicModelAdapter implements ModelAdapter {
     }
   }
 }
+
+// Preserve the original adapter entry point for existing callers.
+export { HttpModelAdapter as AnthropicModelAdapter }

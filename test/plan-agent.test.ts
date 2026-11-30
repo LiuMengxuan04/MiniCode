@@ -10,28 +10,41 @@ import { compactConversation } from '../src/compact/compact.js'
 import type { AgentStep, ChatMessage, ModelAdapter } from '../src/types.js'
 import type { PlanDocument } from '../src/plan/types.js'
 
-function requestPlan(messages: ChatMessage[]): PlanDocument {
-  const system = messages.find(message => message.role === 'system')
-  assert.ok(system?.role === 'system')
-  return JSON.parse(system.content.split('\n').at(-1)!) as PlanDocument
+function requestPlan(messages: ChatMessage[]): Pick<PlanDocument, 'todos'> {
+  for (const message of [...messages].reverse()) {
+    if (message.role === 'user' && message.internal === 'plan') {
+      assert.match(message.content, /^<system-reminder>\nSession plan /)
+      assert.ok(message.content.endsWith('\n</system-reminder>'))
+      return { todos: [...message.content.matchAll(/^- \[([x> ])\] (.*) \(id: (.*)\)$/gm)].map(([, marker, title, id]) => ({
+        id, title, status: marker === 'x' ? 'completed' : marker === '>' ? 'in_progress' : 'pending',
+      })) }
+    }
+    if (message.role === 'tool_result' && message.toolName === 'update_plan') return JSON.parse(message.content)
+  }
+  return { todos: [] }
 }
 
 describe('Plan in the agent turn', () => {
   it('refreshes state after tools and across turns, while ordinary final still stops', async () => {
     const plan = new PlanManager('session-a')
     const tools = new ToolRegistry([createUpdatePlanTool(plan)])
-    const requests: PlanDocument[] = []
+    const requests: Pick<PlanDocument, 'todos'>[] = []
+    let previous: ChatMessage[] = []
     const model: ModelAdapter = {
       async next(messages): Promise<AgentStep> {
+        assert.deepEqual(messages.slice(0, previous.length), previous)
+        previous = structuredClone(messages)
         requests.push(requestPlan(messages))
+        if (requests.length === 2) assert.equal(messages.at(-1)?.role, 'tool_result')
         if (requests.length === 1) {
+          assert.equal(messages.some(message => message.role === 'user' && message.internal === 'plan'), false)
           return { type: 'tool_calls', calls: [{
             id: 'plan-start', toolName: 'update_plan', input: {
               todos: [{ title: 'Inspect code', status: 'in_progress' }],
             },
           }] }
         }
-        assert.deepEqual(requestPlan(messages), plan.getSnapshot())
+        assert.deepEqual(requestPlan(messages).todos, plan.getSnapshot().todos)
         return { type: 'assistant', content: 'This turn is finished.' }
       },
     }
@@ -87,7 +100,7 @@ describe('Plan in the agent turn', () => {
       plan, tools: new ToolRegistry([createUpdatePlanTool(plan)]),
       cwd: process.cwd(), messages: compacted.messages,
       model: { async next(messages) {
-        assert.deepEqual(requestPlan(messages), plan.getSnapshot())
+        assert.deepEqual(requestPlan(messages).todos, plan.getSnapshot().todos)
         return { type: 'assistant', content: 'done' }
       } },
     })

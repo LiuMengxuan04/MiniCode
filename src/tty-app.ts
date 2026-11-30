@@ -1449,7 +1449,7 @@ async function executeTtyTurn(
     result = await runAgentTurnWithOutcome({
       model: args.model,
       tools: args.execution!.toolsFor(request.mode),
-      runtimeContext: () => args.execution!.contextFor(request.mode),
+      runtimeReminder: messages => args.execution!.reminderFor(request.mode, messages),
       maxSteps: request.mode ? 50 : undefined,
       stopOnFatalToolError: !!request.mode,
       signal: request.signal,

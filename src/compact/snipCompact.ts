@@ -1,4 +1,4 @@
-import type { ChatMessage } from '../types.js'
+import { isStateReminder, type ChatMessage } from '../types.js'
 import type { ContextStats } from '../utils/token-estimator.js'
 import {
   estimateMessagesTokens,
@@ -113,6 +113,7 @@ function toolResultLooksImportantError(message: Extract<ChatMessage, {
 }
 
 function messageTextLooksImportantError(message: ChatMessage): boolean {
+  if (message.role === 'user' && message.internal) return false
   if (
     message.role !== 'user' &&
     message.role !== 'assistant' &&
@@ -246,7 +247,8 @@ function findCandidateRange(messages: ChatMessage[]): {
   const keepRecentStart = Math.max(0, messages.length - SNIP_KEEP_RECENT_MESSAGES)
   let lastUserIndex = -1
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]!.role === 'user') {
+    const message = messages[i]!
+    if (message.role === 'user' && !isStateReminder(message.internal)) {
       lastUserIndex = i
       break
     }

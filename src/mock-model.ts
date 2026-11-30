@@ -1,8 +1,8 @@
-import type { AgentStep, ChatMessage, ModelAdapter } from './types.js'
+import { isStateReminder, type AgentStep, type ChatMessage, type ModelAdapter } from './types.js'
 
 function lastUserMessage(messages: ChatMessage[]): string {
-  const last = [...messages].reverse().find(message => message.role === 'user')
-  return last?.content ?? ''
+  const last = [...messages].reverse().find(message => message.role === 'user' && !isStateReminder(message.internal))
+  return last?.role === 'user' ? last.content : ''
 }
 
 function lastToolMessage(messages: ChatMessage[]): ChatMessage | undefined {

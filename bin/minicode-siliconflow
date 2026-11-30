@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${SILICONFLOW_API_KEY:?Set SILICONFLOW_API_KEY to your SiliconFlow API key}"
+export MINI_CODE_MODEL='deepseek-ai/DeepSeek-V4.1-Flash'
+export ANTHROPIC_BASE_URL='https://api.siliconflow.cn/v1/chat/completions'
+export ANTHROPIC_AUTH_TOKEN="$SILICONFLOW_API_KEY"
+exec "$(dirname "$0")/minicode" "$@"

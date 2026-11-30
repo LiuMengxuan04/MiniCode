@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { PlanManager } from '../src/plan/manager.js'
-import { formatPlan, withPlanContext } from '../src/plan/context.js'
+import { formatPlan, nextPlanReminder, PLAN_REMINDER_DISTANCE_TOKENS, PLAN_REMINDER_DISTANCE_ROUNDS, PLAN_REMINDER_MIN_ROUNDS } from '../src/plan/context.js'
 import { createUpdatePlanTool } from '../src/tools/plan.js'
 import { ToolRegistry } from '../src/tool.js'
 import { tryHandleLocalCommand, completeSlashCommand } from '../src/cli-commands.js'
@@ -151,14 +151,116 @@ describe('Plan tool and display', () => {
     }
   })
 
-  it('adds current plan context without modifying history or duplicating system messages', () => {
-    const plan = new PlanManager('session-a')
-    const snapshot = plan.update([{ title: 'Read source', status: 'pending' }])
-    const messages: ChatMessage[] = [{ role: 'system', content: 'Base instructions' }]
-    const projected = withPlanContext(messages, snapshot)
-    assert.deepEqual(messages, [{ role: 'system', content: 'Base instructions' }])
-    assert.equal(projected.filter(message => message.role === 'system').length, 1)
-    assert.match((projected[0] as { content: string }).content, /Read source/)
-    assert.equal(withPlanContext([], snapshot)[0].role, 'system')
+})
+
+describe('Plan reminders', () => {
+  const result = (content: string, isError = false): ChatMessage => ({
+    role: 'tool_result', toolUseId: 'plan', toolName: 'update_plan', content, isError,
+  })
+  const round = (): ChatMessage[] => [
+    { role: 'assistant_thinking', blocks: [{ type: 'thinking', thinking: 'Think' }] },
+    { role: 'assistant_progress', content: 'Working' },
+    { role: 'assistant', content: 'Next' },
+    ...Array.from({ length: 6 }, (_, i): ChatMessage => ({
+      role: 'assistant_tool_call', toolUseId: String(i), toolName: 'read_file', input: {},
+    })),
+    { role: 'tool_result', toolUseId: '0', toolName: 'read_file', content: 'ok', isError: false },
+  ]
+  const longOutput: ChatMessage = {
+    role: 'tool_result', toolUseId: 'read', toolName: 'read_file', isError: false,
+    content: 'a'.repeat(2 * PLAN_REMINDER_DISTANCE_TOKENS),
+  }
+
+  it('does not inject into a fresh empty session and emits a clear only once', () => {
+    const plan = new PlanManager('session')
+    assert.equal(nextPlanReminder([], plan.getSnapshot()), undefined)
+    assert.equal(nextPlanReminder([{ role: 'user', content: 'Hello' }], plan.getSnapshot()), undefined)
+    const old = plan.update([{ title: 'Work', status: 'pending' }])
+    const reminder = nextPlanReminder([], old)!
+    plan.reset('resumed')
+    for (const anchor of [reminder, result(JSON.stringify(old)), result('Stored output preview')]) {
+      const clear = nextPlanReminder([anchor], plan.getSnapshot())!
+      assert.deepEqual(clear, { role: 'user', internal: 'plan', content:
+        '<system-reminder>\nSession plan cleared (0 items). System state snapshot, not a user message.\n</system-reminder>' })
+      assert.equal(nextPlanReminder([anchor, clear, longOutput, ...round()], plan.getSnapshot()), undefined)
+    }
+    assert.equal(nextPlanReminder([result(JSON.stringify(plan.getSnapshot()))], plan.getSnapshot()), undefined)
+  })
+
+  it('renders the exact state snapshot and retains the CLI display', () => {
+    const plan = new PlanManager('session').update([
+      { title: 'Done', status: 'completed' }, { title: 'Working', status: 'in_progress' },
+      { title: 'Later', status: 'pending' },
+    ])
+    assert.deepEqual(nextPlanReminder([], plan), { role: 'user', internal: 'plan', content: [
+      '<system-reminder>',
+      'Session plan (1/3 completed). System state snapshot, not a user message:',
+      `- [x] Done (id: ${plan.todos[0].id})`,
+      `- [>] Working (id: ${plan.todos[1].id})`,
+      `- [ ] Later (id: ${plan.todos[2].id})`,
+      'Continue working on open items and call update_plan when status changes.',
+      '</system-reminder>',
+    ].join('\n') })
+    assert.match(formatPlan(plan), /^Plan: 1\/3 completed/)
+  })
+
+  it('requires a full assistant round after the anchor even with 8K+ tokens', () => {
+    assert.equal(PLAN_REMINDER_MIN_ROUNDS, 1)
+    const plan = new PlanManager('session').update([{ title: 'Work', status: 'pending' }])
+    const reminder = nextPlanReminder([], plan)!
+    for (const anchor of [reminder, result(JSON.stringify(plan))]) {
+      const history: ChatMessage[] = [...round(), anchor, longOutput]
+      assert.equal(nextPlanReminder(history, plan), undefined)
+      history.push({ role: 'assistant', content: 'ok' })
+      assert.deepEqual(nextPlanReminder(history, plan), reminder)
+      assert.equal(nextPlanReminder([...history, reminder], plan), undefined)
+      const below: ChatMessage[] = [anchor, { ...longOutput, content: 'a'.repeat(2 * (PLAN_REMINDER_DISTANCE_TOKENS - 2)) },
+        { role: 'assistant', content: 'ok' }]
+      assert.equal(nextPlanReminder(below, plan), undefined)
+      below.push({ role: 'assistant', content: 'ok' })
+      assert.deepEqual(nextPlanReminder(below, plan), reminder, 'exact token threshold is inclusive')
+    }
+  })
+
+  it('refreshes after five short rounds, counting consecutive assistant messages only once', () => {
+    const plan = new PlanManager('session').update([{ title: 'Work', status: 'in_progress' }])
+    const reminder = nextPlanReminder([], plan)!
+    for (const anchor of [reminder, result(JSON.stringify(plan))]) {
+      const history = [anchor]
+      for (let i = 1; i <= PLAN_REMINDER_DISTANCE_ROUNDS; i++) {
+        history.push(...round())
+        assert.deepEqual(nextPlanReminder(history, plan), i < PLAN_REMINDER_DISTANCE_ROUNDS ? undefined : reminder)
+      }
+    }
+  })
+
+  it('never periodically refreshes an unchanged completed plan on either distance axis', () => {
+    const plan = new PlanManager('session').update([{ title: 'Done', status: 'completed' }])
+    const reminder = nextPlanReminder([], plan)!
+    assert.ok(reminder.role === 'user')
+    assert.match(reminder.content, /All plan items are completed.\n<\/system-reminder>$/)
+    for (const anchor of [reminder, result(JSON.stringify(plan))]) {
+      assert.equal(nextPlanReminder([anchor, longOutput, ...Array.from({ length: PLAN_REMINDER_DISTANCE_ROUNDS + 1 }, round).flat()], plan), undefined)
+    }
+  })
+
+  it('uses the nearest anchor, normalizes tool Todos, and repairs missing or damaged state', () => {
+    const manager = new PlanManager('session')
+    const plan = manager.update([{ title: 'Work', status: 'pending' }])
+    const reminder = nextPlanReminder([], plan)!
+    const same = result(JSON.stringify({ ...plan, explanation: 'Extra', todos: plan.todos.map(todo => ({ ...todo, extra: true })) }))
+    assert.equal(nextPlanReminder([same], plan), undefined)
+    for (const changed of [
+      { ...plan, id: 'other' },
+      { ...plan, todos: plan.todos.map(todo => ({ ...todo, title: 'Changed' })) },
+      { ...plan, todos: plan.todos.map(todo => ({ ...todo, status: 'completed' })) },
+      { ...plan, todos: plan.todos.map(todo => ({ ...todo, id: 'other' })) },
+    ]) assert.deepEqual(nextPlanReminder([same, result(JSON.stringify(changed))], plan), reminder)
+    assert.deepEqual(nextPlanReminder([same, result('Stored preview')], plan), reminder)
+    assert.equal(nextPlanReminder([same, result('Failed', true)], plan), undefined)
+    assert.equal(nextPlanReminder([same, result('{}')], plan), undefined)
+    assert.deepEqual(nextPlanReminder([{ role: 'user', internal: 'plan', content: 'Old snapshot' }], plan), reminder)
+    const completed = manager.update(plan.todos.map(todo => ({ ...todo, status: 'completed' })))
+    assert.ok(nextPlanReminder([reminder], completed), 'changed completion state is delivered immediately')
   })
 })

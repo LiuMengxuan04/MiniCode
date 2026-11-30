@@ -192,7 +192,7 @@ describe('requestWithPromptTooLongRecovery', () => {
     assert.equal(persistedSnips, 1)
   })
 
-  it('keeps current plan and runtime context on retries without persisting them', async () => {
+  it('keeps current plan and runtime reminders on retries without mutating persisted system prompt', async () => {
     const plan = new PlanManager('recovery-test')
     const initial = plan.update([{ title: 'First plan', status: 'pending' }])
     let calls = 0
@@ -202,8 +202,10 @@ describe('requestWithPromptTooLongRecovery', () => {
           calls += 1
           const system = request.find(message => message.role === 'system')
           assert.ok(system?.role === 'system')
-          assert.ok(system.content.includes(`runtime-${calls}`))
-          assert.ok(system.content.includes(calls === 1 ? 'First plan' : 'Updated plan'))
+          assert.ok(!system.content.includes('First plan') && !system.content.includes('Updated plan'))
+          const reminders = request.filter(message => message.role === 'user' && message.internal)
+          assert.ok(reminders.some(message => message.content.includes(`runtime-${calls}`)))
+          assert.ok(reminders.some(message => message.content.includes(calls === 1 ? 'First plan' : 'Updated plan')))
           if (calls === 1) {
             plan.update([{ id: initial.todos[0]!.id, title: 'Updated plan', status: 'in_progress' }])
             throw new ModelRequestError('prompt is too long', 400)
@@ -212,14 +214,17 @@ describe('requestWithPromptTooLongRecovery', () => {
         },
       },
       tools: new ToolRegistry([]), messages, cwd: process.cwd(), plan,
-      runtimeContext: () => `runtime-${calls + 1}`,
+      runtimeReminder: () => ({ role: 'user', internal: 'goal', content: `<system-reminder>\nruntime-${calls + 1}\n</system-reminder>` }),
       onSnipCompact(snip) {
         assert.deepEqual(snip.messages.filter(message => message.role === 'system'), [messages[0]])
+        assert.ok(!snip.messages.some(message => message.role === 'user' && message.content.includes('First plan')))
       },
     })
     assert.equal(calls, 2)
     assert.equal(result.outcome, 'final')
     assert.deepEqual(result.messages.filter(message => message.role === 'system'), [messages[0]])
+    assert.ok(result.messages.some(message => message.role === 'user' && message.content.includes('Updated plan')))
+    assert.ok(!result.messages.some(message => message.role === 'user' && message.content.includes('First plan')))
   })
 
   it('aborts a recovered request even when the adapter ignores the signal', async () => {
