@@ -3,6 +3,20 @@ import type { AgentStep, ChatMessage, ModelToolDefinition } from './types.js'
 import { buildAnthropicSnipBoundaryText } from './compact/snipCompact.js'
 import { normalizeEndpointUrl, parseAssistantText, postModelRequest } from './model-http.js'
 import { resolveMaxOutputTokens } from './utils/context.js'
+import { ModelRequestError } from './utils/errors.js'
+
+const reasoningRequiredTargets = new Set<string>()
+
+function isDeepSeekApiHost(baseUrl: string): boolean {
+  const host = new URL(baseUrl).hostname.toLowerCase()
+  return host === 'api.deepseek.com' || host.endsWith('.deepseek.com')
+}
+
+function isMissingReasoningContentError(error: unknown): boolean {
+  return error instanceof ModelRequestError
+    && error.status === 400
+    && /reasoning_content/i.test(error.message)
+}
 
 type FunctionCall = {
   id: string
@@ -18,7 +32,11 @@ type Assistant = {
 type WireMessage = Assistant | { role: 'system' | 'user'; content: string }
   | { role: 'tool'; tool_call_id: string; content: string }
 
-function toChatMessages(messages: ChatMessage[], currentOrigin: string): WireMessage[] {
+function toChatMessages(
+  messages: ChatMessage[],
+  currentOrigin: string,
+  backfillEmptyReasoning = false,
+): WireMessage[] {
   const converted: WireMessage[] = []
   for (const message of messages) {
     switch (message.role) {
@@ -64,6 +82,13 @@ function toChatMessages(messages: ChatMessage[], currentOrigin: string): WireMes
       }
     }
   }
+  if (backfillEmptyReasoning) {
+    for (const message of converted) {
+      if (message.role === 'assistant' && message.reasoning_content === undefined) {
+        message.reasoning_content = ''
+      }
+    }
+  }
   return converted
 }
 
@@ -72,24 +97,53 @@ function parseToolArguments(raw: string): unknown {
   try { return JSON.parse(raw) } catch { return raw }
 }
 
+type ChatCompletionResponse = {
+  choices?: { message?: Assistant; finish_reason?: string }[]
+  usage?: {
+    prompt_tokens: number
+    completion_tokens: number
+    total_tokens: number
+    prompt_cache_hit_tokens?: number
+    prompt_tokens_details?: { cached_tokens?: number }
+  }
+}
+
 export async function requestChatCompletion(
   runtime: RuntimeConfig, messages: ChatMessage[], tools: ModelToolDefinition[], signal?: AbortSignal,
 ): Promise<AgentStep> {
   const currentOrigin = `chat_completions:${normalizeEndpointUrl(runtime.baseUrl)}`
-  const data = await postModelRequest(runtime.baseUrl, {
+  const targetKey = `${currentOrigin}\0${runtime.model}`
+  const headers = {
     'content-type': 'application/json',
     Authorization: `Bearer ${runtime.authToken ?? runtime.apiKey}`,
-  }, {
+  }
+  const maxTokens = resolveMaxOutputTokens(runtime.model, runtime.maxOutputTokens)
+  const wireTools = tools.length ? tools.map(tool => ({ type: 'function', function: {
+    name: tool.name, description: tool.description, parameters: tool.inputSchema,
+  } })) : undefined
+  const send = (wireMessages: WireMessage[]) => postModelRequest(runtime.baseUrl, headers, {
     model: runtime.model,
-    messages: toChatMessages(messages, currentOrigin),
-    max_tokens: resolveMaxOutputTokens(runtime.model, runtime.maxOutputTokens),
-    tools: tools.length ? tools.map(tool => ({ type: 'function', function: {
-      name: tool.name, description: tool.description, parameters: tool.inputSchema,
-    } })) : undefined,
-  }, signal) as {
-    choices?: { message?: Assistant; finish_reason?: string }[]
-    usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number
-      prompt_cache_hit_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
+    messages: wireMessages,
+    max_tokens: maxTokens,
+    tools: wireTools,
+  }, signal) as Promise<ChatCompletionResponse>
+
+  const backfill = reasoningRequiredTargets.has(targetKey)
+    || (tools.length > 0 && isDeepSeekApiHost(runtime.baseUrl))
+  const wireMessages = toChatMessages(messages, currentOrigin, backfill)
+  let data: ChatCompletionResponse
+  try {
+    data = await send(wireMessages)
+  } catch (error) {
+    if (
+      backfill
+      || !isMissingReasoningContentError(error)
+      || !wireMessages.some(message => message.role === 'assistant' && message.reasoning_content === undefined)
+    ) {
+      throw error
+    }
+    data = await send(toChatMessages(messages, currentOrigin, true))
+    if (reasoningRequiredTargets.size < 64) reasoningRequiredTargets.add(targetKey)
   }
   const choice = data.choices?.[0]
   const message = choice?.message
