@@ -134,6 +134,11 @@ export type AgentTurnArgs = {
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
   contentReplacementState?: ContentReplacementState
   contextCollapseState?: ContextCollapseState
+  /**
+   * Conversation id the turn belongs to. Passed through to the tool
+   * context so tools can scope per-conversation state.
+   */
+  sessionId?: string
   signal?: AbortSignal
   plan?: PlanManager
   runtimeContext?: () => string
@@ -460,7 +465,12 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
         const result = await args.tools.execute(
           call.toolName,
           call.input,
-          { cwd: args.cwd, permissions: args.permissions, signal: args.signal },
+          {
+            cwd: args.cwd,
+            permissions: args.permissions,
+            signal: args.signal,
+            sessionId: args.sessionId,
+          },
         )
         sawToolResultThisTurn = true
         if (!result.ok) {

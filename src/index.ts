@@ -110,6 +110,9 @@ async function main(): Promise<void> {
     },
   ]
   const contentReplacementState = createContentReplacementState()
+  // The non-interactive loop keeps one transcript for the whole process,
+  // so tool state that is scoped per conversation uses a single stable id.
+  const nonInteractiveSessionId = crypto.randomUUID().slice(0, 8)
   const contextCollapseState = createContextCollapseState()
 
   async function refreshSystemPrompt(): Promise<void> {
@@ -184,6 +187,7 @@ async function main(): Promise<void> {
             signal: request.signal, maxSteps: request.mode ? 50 : undefined,
             stopOnFatalToolError: !!request.mode,
             modelName: runtime?.model ?? '', contentReplacementState, contextCollapseState,
+            sessionId: nonInteractiveSessionId,
             onAssistantMessage: content => console.log(`\n${content}\n`),
           })
           messages = result.messages

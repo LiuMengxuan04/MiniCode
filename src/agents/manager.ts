@@ -144,6 +144,10 @@ export class SubAgentManager {
         messages,
         cwd: this.options.cwd,
         maxSteps: MAX_SUB_AGENT_STEPS,
+        // A sub agent runs its own transcript, so tool state scoped per
+        // conversation uses the sub agent id to stay independent from the
+        // parent conversation and from other sub agents.
+        sessionId: `subagent-${record.id}`,
         signal: record.controller.signal,
       })
 
