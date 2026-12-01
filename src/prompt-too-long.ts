@@ -48,6 +48,11 @@ export async function requestWithPromptTooLongRecovery(
         messages,
         contextStats: stats,
         modelContextWindow: stats.effectiveInput,
+        // The provider already rejected this request as too long, so the
+        // proactive utilization threshold does not apply here: the local
+        // estimate can sit far below it while the request still has to
+        // shrink. Every other safety rule still applies.
+        force: true,
       })
 
       if (!snip.didSnip || snip.messages === messages) {

@@ -7,6 +7,8 @@ import { runAgentTurn, runAgentTurnWithOutcome } from '../src/agent-loop.js'
 import { PlanManager } from '../src/plan/manager.js'
 import { ToolRegistry } from '../src/tool.js'
 import type { PermissionManager } from '../src/permissions.js'
+import { computeContextStats } from '../src/utils/token-estimator.js'
+import { SNIP_COMPACT_THRESHOLD } from '../src/compact/constants.js'
 
 function makeMessages(count: number): ChatMessage[] {
   const messages: ChatMessage[] = [
@@ -95,6 +97,34 @@ describe('requestWithPromptTooLongRecovery', () => {
     // second attempt must use compacted (different) messages
     assert.notEqual(result.messages, messages)
     assert.ok(result.messages.length < messages.length)
+  })
+
+  it('recovers even when the local utilization is below the snip threshold', async () => {
+    // The provider rejected the request, so the transcript has to shrink even
+    // though the local estimate sits far below the proactive threshold.
+    const ptl = new ModelRequestError('prompt is too long', 400)
+    const small = makeMessages(6)
+    const { adapter, seen } = makeAdapter([
+      { messages: small, step: ptl },
+      { messages: small, step: okStep },
+    ])
+
+    const stats = computeContextStats(small, 'test-model')
+    assert.ok(
+      stats.utilization < SNIP_COMPACT_THRESHOLD,
+      `expected utilization below the threshold, got ${stats.utilization}`,
+    )
+
+    const result = await requestWithPromptTooLongRecovery({
+      model: adapter,
+      modelName: 'test-model',
+      messages: small,
+    })
+
+    assert.equal(seen.length, 2, 'should retry after the provider rejected the request')
+    assert.equal(result.step, okStep)
+    assert.ok(result.messages.length < small.length)
+    assert.notEqual(result.messages, small)
   })
 
   it('awaits the full snip callback before retrying', async () => {
@@ -231,21 +261,26 @@ describe('requestWithPromptTooLongRecovery', () => {
 
   it('rethrows when a retried request still fails and nothing more can be freed', async () => {
     const ptl = new ModelRequestError('prompt is too long', 400)
+    // The provider keeps rejecting every attempt. The recovery compacts and
+    // retries until the retry budget is exhausted, then surfaces the error.
+    const long = makeMessages(40)
     const { adapter, seen } = makeAdapter([
-      { messages, step: ptl },
-      { messages, step: ptl },
+      { messages: long, step: ptl },
+      { messages: long, step: ptl },
+      { messages: long, step: ptl },
+      { messages: long, step: ptl },
     ])
     await assert.rejects(
       requestWithPromptTooLongRecovery({
         model: adapter,
         modelName: 'test-model',
-        messages,
+        messages: long,
       }),
       (e: unknown) => e === ptl,
     )
-    // 1 initial attempt + 1 compacted retry; after the first compaction the
-    // transcript drops below the snip threshold, so no further retry happens.
-    assert.equal(seen.length, 2)
+    // The retry budget is bounded, so the model is not called indefinitely.
+    assert.ok(seen.length <= 3, `expected at most 3 attempts, got ${seen.length}`)
+    assert.ok(seen.length >= 2, `expected at least one retry, got ${seen.length}`)
   })
 
   it('rethrows the original error when compaction cannot free anything', async () => {

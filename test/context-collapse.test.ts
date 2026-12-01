@@ -355,8 +355,42 @@ describe('Context Collapse', () => {
     assert.deepEqual(state, beforeState)
   })
 
-  it('does not select messages already covered by a committed span', () => {
-    const messages = makeCollapsibleConversation({
+  it('does not duplicate a summary that is already part of the transcript', () => {
+    const messages = withIds([
+      { role: 'system', content: 'System' },
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Hi' },
+      { role: 'user', content: 'More' },
+    ])
+    const span = committedSpan({ messages, start: 1, end: 3, id: 'span-1' })
+    const state = stateWithSpans([span])
+
+    // A transcript that already carries the summary of the committed span,
+    // for example because an earlier model-facing projection was written
+    // back into the canonical messages and then persisted.
+    const withSummary: ChatMessage[] = [
+      messages[0]!,
+      {
+        role: 'context_summary',
+        id: `collapse-summary-${span.id}`,
+        content: '[Collapsed context summary]\nOlder work was summarized.',
+        compressedCount: span.messageIds.length,
+        timestamp: 123,
+      } as ChatMessage,
+      ...messages.slice(1),
+    ]
+
+    const view = projectCollapsedView(withSummary, state)
+    const summaries = view.filter(message => message.role === 'context_summary')
+
+    assert.equal(summaries.length, 1, 'the summary must not be added a second time')
+    assert.equal(summaries[0]!.id, `collapse-summary-${span.id}`)
+    // The messages the summary replaces must not come back either.
+    assert.equal(view.some(message => message.id === 'm-1'), false)
+    assert.equal(view.some(message => message.id === 'm-2'), false)
+  })
+
+  it('does not select messages already covered by a committed span', () => {    const messages = makeCollapsibleConversation({
       oldPairs: 4,
       oldSize: 20_000,
     })

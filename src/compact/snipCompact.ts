@@ -404,6 +404,14 @@ export async function snipCompactConversation(params: {
   contextStats: ContextStats
   modelContextWindow: number
   logger?: LoggerLike
+  /**
+   * Skip the proactive utilization threshold. Used when the provider has
+   * already rejected the request as too long: the local estimate may be far
+   * below the threshold, but the request still has to shrink. All other
+   * safety rules (candidate range, safe intervals, minimum removals and
+   * minimum tokens freed) still apply.
+   */
+  force?: boolean
 }): Promise<SnipCompactResult> {
   const triggerTokens = params.contextStats.totalTokens
   const tokensBefore = estimateMessagesTokens(params.messages)
@@ -414,7 +422,7 @@ export async function snipCompactConversation(params: {
   const utilization =
     effectiveInput > 0 ? triggerTokens / effectiveInput : params.contextStats.utilization
 
-  if (utilization < SNIP_COMPACT_THRESHOLD) {
+  if (!params.force && utilization < SNIP_COMPACT_THRESHOLD) {
     return noSnipResult(params.messages, tokensBefore, 'below_threshold')
   }
 
