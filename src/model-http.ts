@@ -170,3 +170,9 @@ export async function postModelRequest(
   }
   return data
 }
+
+/** Identify an endpoint independently of credentials, query parameters and trailing slashes. */
+export function normalizeEndpointUrl(url: string): string {
+  const endpoint = new URL(url)
+  return endpoint.origin + endpoint.pathname.replace(/\/+$/, '')
+}

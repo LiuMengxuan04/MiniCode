@@ -11,7 +11,7 @@ import type {
 import type { RuntimeConfig } from './config.js'
 import { resolveMaxOutputTokens } from './utils/context.js'
 import { buildAnthropicSnipBoundaryText } from './compact/snipCompact.js'
-import { parseAssistantText, postModelRequest } from './model-http.js'
+import { normalizeEndpointUrl, parseAssistantText, postModelRequest } from './model-http.js'
 import { requestChatCompletion } from './chat-completions.js'
 import { throwIfAborted } from './abort.js'
 
@@ -132,7 +132,7 @@ function pushAnthropicMessage(
   messages.push({ role, content: [block] })
 }
 
-function toAnthropicMessages(messages: ChatMessage[]): {
+function toAnthropicMessages(messages: ChatMessage[], currentOrigin: string): {
   system: string
   messages: AnthropicMessage[]
 } {
@@ -142,6 +142,22 @@ function toAnthropicMessages(messages: ChatMessage[]): {
     .join('\n\n')
 
   const converted: AnthropicMessage[] = []
+  // Reserve every legal historical ID before allocating replacements.
+  const legalId = /^[a-zA-Z0-9_-]+$/
+  const reserved = new Set(messages.flatMap(message =>
+    'toolUseId' in message && legalId.test(message.toolUseId) ? [message.toolUseId] : []))
+  const mappedIds = new Map<string, string>()
+  const toolId = (id: string): string => {
+    if (legalId.test(id)) return id
+    const existing = mappedIds.get(id)
+    if (existing) return existing
+    const base = id.replace(/[^a-zA-Z0-9_-]/g, '_') || 'tool'
+    let mapped = base
+    for (let suffix = 1; reserved.has(mapped); suffix++) mapped = `${base}_${suffix}`
+    reserved.add(mapped)
+    mappedIds.set(id, mapped)
+    return mapped
+  }
 
   for (const message of messages) {
     if (message.role === 'system') continue
@@ -152,8 +168,13 @@ function toAnthropicMessages(messages: ChatMessage[]): {
     }
 
     if (message.role === 'assistant_thinking') {
+      if (message.origin !== undefined && message.origin !== currentOrigin) continue
       for (const block of message.blocks) {
-        pushAnthropicMessage(converted, 'assistant', block)
+        if ((block.type === 'thinking' && typeof block.thinking === 'string'
+          && typeof block.signature === 'string' && block.signature.length > 0)
+          || (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data.length > 0)) {
+          pushAnthropicMessage(converted, 'assistant', block)
+        }
       }
       continue
     }
@@ -170,7 +191,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
     if (message.role === 'assistant_tool_call') {
       pushAnthropicMessage(converted, 'assistant', {
         type: 'tool_use',
-        id: message.toolUseId,
+        id: toolId(message.toolUseId),
         name: message.toolName,
         input: message.input,
       })
@@ -193,7 +214,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
 
     pushAnthropicMessage(converted, 'user', {
       type: 'tool_result',
-      tool_use_id: message.toolUseId,
+      tool_use_id: toolId(message.toolUseId),
       content: message.content,
       is_error: message.isError,
     })
@@ -214,11 +235,14 @@ export class HttpModelAdapter implements ModelAdapter {
   ) {
     throwIfAborted(options.signal)
     const runtime = await this.getRuntimeConfig()
-    if (new URL(runtime.baseUrl).pathname.replace(/\/$/, '').endsWith('/chat/completions')) {
+    if (new URL(runtime.baseUrl).pathname.replace(/\/+$/, '').endsWith('/chat/completions')) {
       return requestChatCompletion(runtime, messages, options.tools ?? this.tools.list(), options.signal)
     }
-    const payload = toAnthropicMessages(messages)
-    const url = `${runtime.baseUrl.replace(/\/$/, '')}/v1/messages`
+    const endpoint = new URL(runtime.baseUrl)
+    endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, '')}/v1/messages`
+    const url = endpoint.toString()
+    const thinkingOrigin = `anthropic:${normalizeEndpointUrl(url)}`
+    const payload = toAnthropicMessages(messages, thinkingOrigin)
     const maxOutputTokens = resolveMaxOutputTokens(
       runtime.model,
       runtime.maxOutputTokens,
@@ -307,6 +331,7 @@ export class HttpModelAdapter implements ModelAdapter {
             ? ('progress' as const)
             : undefined,
         thinkingBlocks,
+        thinkingOrigin,
         diagnostics,
         usage,
       }
@@ -317,6 +342,7 @@ export class HttpModelAdapter implements ModelAdapter {
       content: parsedText.content,
       kind: parsedText.kind,
       thinkingBlocks,
+      thinkingOrigin,
       diagnostics,
       usage,
     }

@@ -30,7 +30,7 @@ export function isStateReminder(kind?: InternalMessageKind): boolean {
 export type ChatMessage =
   | ({ role: 'system'; content: string } & MessageIdentity)
   | ({ role: 'user'; content: string; internal?: InternalMessageKind } & MessageIdentity)
-  | ({ role: 'assistant_thinking'; blocks: ProviderThinkingBlock[] } & MessageIdentity)
+  | ({ role: 'assistant_thinking'; blocks: ProviderThinkingBlock[]; origin?: string } & MessageIdentity)
   | ({ role: 'assistant'; content: string } & ProviderUsageMetadata & MessageIdentity)
   | ({ role: 'assistant_progress'; content: string } & ProviderUsageMetadata & MessageIdentity)
   | ({
@@ -88,6 +88,7 @@ export type AgentStep =
       content: string
       kind?: 'final' | 'progress'
       thinkingBlocks?: ProviderThinkingBlock[]
+      thinkingOrigin?: string
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
     }
@@ -97,6 +98,7 @@ export type AgentStep =
       content?: string
       contentKind?: 'progress'
       thinkingBlocks?: ProviderThinkingBlock[]
+      thinkingOrigin?: string
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
     }

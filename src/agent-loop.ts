@@ -195,13 +195,14 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
     ]
   }
 
-  const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined) => {
+  const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined, origin?: string) => {
     if (!blocks || blocks.length === 0) return
     messages = [
       ...messages,
       {
         role: 'assistant_thinking',
         blocks,
+        ...(origin ? { origin } : {}),
       },
     ]
   }
@@ -334,7 +335,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
           })
         ) {
           args.onProgressMessage?.(next.content)
-          appendThinkingBlocks(next.thinkingBlocks)
+          appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
           messages = [
             ...messages,
             { role: 'assistant_progress', content: next.content },
@@ -399,7 +400,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
               : `模型返回空响应，已停止当前回合。请重试，或要求模型继续。${diagnosticsSuffix}`
 
           args.onAssistantMessage?.(fallbackContent, { final: true })
-          appendThinkingBlocks(next.thinkingBlocks)
+          appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
           messages = [
             ...messages,
             {
@@ -414,7 +415,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
           role: 'assistant',
           content: next.content,
         }
-        appendThinkingBlocks(next.thinkingBlocks)
+        appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
         const withAssistant: ChatMessage[] = [
           ...messages,
           withProviderUsage(assistantMessage, next.usage),
@@ -428,7 +429,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
         return finish('final')
       }
 
-      appendThinkingBlocks(next.thinkingBlocks)
+      appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
 
       if (next.content) {
         if (next.contentKind === 'progress') {
