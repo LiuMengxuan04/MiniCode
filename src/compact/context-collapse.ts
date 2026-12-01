@@ -206,6 +206,19 @@ export function projectCollapsedView(
     return messages
   }
 
+  // A transcript can already contain the summary of a committed span: the
+  // span is persisted next to the transcript, and the model-facing
+  // projection of an earlier turn may have been written back into the
+  // canonical messages. Re-projecting that transcript must not add the same
+  // summary a second time, and the messages the summary replaces must not
+  // come back either.
+  const existingSummaryIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role === 'context_summary' && message.id) {
+      existingSummaryIds.add(message.id)
+    }
+  }
+
   const projections = state.spans
     .map(span => projectSpan(messages, span))
     .filter((projection): projection is NonNullable<typeof projection> => Boolean(projection))
@@ -234,7 +247,13 @@ export function projectCollapsedView(
       result.push(markProviderUsageStale(messages[cursor]!, CONTEXT_COLLAPSE_STALE_REASON))
       cursor += 1
     }
-    result.push(projection.message)
+    // When the summary is already part of the transcript it is kept where it
+    // is, and only the messages it replaces are dropped. Inserting it again
+    // would duplicate it in the outgoing request.
+    const summaryId = projection.message.id
+    if (summaryId === undefined || !existingSummaryIds.has(summaryId)) {
+      result.push(projection.message)
+    }
     for (let i = projection.start; i < projection.end; i++) {
       occupiedIndices.add(i)
     }
