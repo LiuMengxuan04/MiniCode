@@ -38,6 +38,7 @@ import {
   listAllProjects,
 } from './session.js'
 import type { SessionMeta, ProjectMeta } from './session.js'
+import { resetReadCacheForSession } from './tools/read-file.js'
 import { spawn } from 'node:child_process'
 import { parseInputChunk, type ParsedInputEvent } from './tui/input-parser.js'
 import {
@@ -943,6 +944,7 @@ async function executeToolShortcut(
     const result = await args.tools.execute(toolName, input, {
       cwd: args.cwd,
       permissions: args.permissions,
+      sessionId: args.sessionId,
     })
 
     state.recentTools.push({
@@ -979,6 +981,10 @@ async function resumeSession(
   sessionId: string,
   loaded: ChatMessage[],
 ): Promise<void> {
+  // The resumed transcript comes from disk, not from this process's memory,
+  // so any dedup state cached under the previous session id (or under this
+  // id from an earlier run) must not decide whether a read is a repeat.
+  resetReadCacheForSession(sessionId)
   args.sessionId = sessionId
   args.plan.reset(sessionId)
   const systemContent =
@@ -1314,6 +1320,7 @@ async function handleInput(
   }
 
   if (input === '/new') {
+    resetReadCacheForSession(args.sessionId)
     args.sessionId = crypto.randomUUID().slice(0, 8)
     args.plan.reset(args.sessionId)
     args.alreadySavedCount = 0
@@ -1338,6 +1345,7 @@ async function handleInput(
       })
       return false
     }
+    resetReadCacheForSession(args.sessionId)
     args.sessionId = newId
     args.plan.reset(newId)
     args.alreadySavedCount = args.messages.length - 1
@@ -1452,6 +1460,7 @@ async function executeTtyTurn(
       modelName: args.runtime?.model ?? '',
       contentReplacementState: args.contentReplacementState,
       contextCollapseState: args.contextCollapseState,
+      sessionId: args.sessionId,
       onContextStats(stats) {
         state.contextStats = stats
         rerender()

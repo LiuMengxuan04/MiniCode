@@ -7,6 +7,13 @@ import { throwIfAborted } from './abort.js'
 export type ToolContext = {
   cwd: string
   permissions?: PermissionManager
+  /**
+   * Identifies the conversation the tool call belongs to. Tools that keep
+   * per-conversation state (for example the read_file dedup cache) scope
+   * that state by this id, so state does not leak across conversations
+   * inside one long-lived process.
+   */
+  sessionId?: string
   signal?: AbortSignal
 }
 
