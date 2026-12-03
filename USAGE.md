@@ -286,6 +286,28 @@ Example configuration:
 }
 ```
 
+OpenAI-compatible Chat Completions endpoints are configured explicitly with `provider: "openai-compatible"` and per-model limits (`contextWindow`, `maxOutputTokens`, `supportsTools`) rather than inferred from model names:
+
+```json
+{
+  "provider": "openai-compatible",
+  "baseUrl": "https://api.example.com/v1",
+  "model": "your-model-name",
+  "models": {
+    "your-model-name": {
+      "contextWindow": 32768,
+      "maxOutputTokens": 8192,
+      "supportsTools": true
+    }
+  },
+  "env": {
+    "OPENAI_API_KEY": "your-api-key"
+  }
+}
+```
+
+When `supportsTools` is omitted or `false`, tool support stays disabled and tool-bearing requests are rejected explicitly instead of stripping tools silently. Requests whose estimated input (system, history, and tool schemas) plus `maxOutputTokens` exceed `contextWindow` are rejected before calling the endpoint.
+
 Project-scoped MCP config is also supported through Claude Code compatible `.mcp.json`,
 but it is not loaded by default because it can spawn local commands from the
 current repository. Use it only after you trust the project:

@@ -273,13 +273,33 @@ export async function tryHandleLocalCommand(
 
   if (input === '/status') {
     const runtime = await loadRuntimeConfig()
-    return [
+    const provider = runtime.provider ?? 'anthropic'
+    const authLabel =
+      provider === 'openai-compatible'
+        ? runtime.authToken
+          ? 'OPENAI_AUTH_TOKEN'
+          : 'OPENAI_API_KEY'
+        : runtime.authToken
+          ? 'ANTHROPIC_AUTH_TOKEN'
+          : 'ANTHROPIC_API_KEY'
+    const lines = [
+      `provider: ${provider}`,
       `model: ${runtime.model}`,
       `baseUrl: ${runtime.baseUrl}`,
-      `auth: ${runtime.authToken ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'}`,
-      `mcp servers: ${Object.keys(runtime.mcpServers).length}`,
-      runtime.sourceSummary,
-    ].join('\n')
+      `auth: ${authLabel}`,
+    ]
+    if (runtime.contextWindow !== undefined) {
+      lines.push(`contextWindow: ${runtime.contextWindow}`)
+    }
+    if (runtime.maxOutputTokens !== undefined) {
+      lines.push(`maxOutputTokens: ${runtime.maxOutputTokens}`)
+    }
+    if (runtime.supportsTools !== undefined) {
+      lines.push(`supportsTools: ${runtime.supportsTools}`)
+    }
+    lines.push(`mcp servers: ${Object.keys(runtime.mcpServers).length}`)
+    lines.push(runtime.sourceSummary)
+    return lines.join('\n')
   }
 
   if (input === '/init') {

@@ -3,7 +3,11 @@ import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { loadEffectiveSettings, shouldLoadProjectMcpConfig } from '../src/config.js'
+import {
+  loadEffectiveSettings,
+  resolveRuntimeConfig,
+  shouldLoadProjectMcpConfig,
+} from '../src/config.js'
 
 function makeTempDir(): string {
   const dir = path.join(
@@ -66,4 +70,88 @@ test('project MCP trust flag accepts explicit truthy values only', () => {
     false,
   )
   assert.equal(shouldLoadProjectMcpConfig({}), false)
+})
+
+test('resolveRuntimeConfig supports openai-compatible provider with explicit per-model limits', () => {
+  const runtime = resolveRuntimeConfig(
+    {
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'example-pro',
+      models: {
+        'example-pro': {
+          contextWindow: 32_768,
+          maxOutputTokens: 16_384,
+          supportsTools: false,
+        },
+        'example-fast': {
+          contextWindow: 32_768,
+          maxOutputTokens: 8_192,
+          supportsTools: true,
+        },
+      },
+      env: {
+        OPENAI_API_KEY: 'sk-test-123',
+      },
+    },
+    {},
+  )
+
+  assert.equal(runtime.provider, 'openai-compatible')
+  assert.equal(runtime.model, 'example-pro')
+  assert.equal(runtime.baseUrl, 'https://api.example.com/v1')
+  assert.equal(runtime.apiKey, 'sk-test-123')
+  assert.equal(runtime.contextWindow, 32_768)
+  assert.equal(runtime.maxOutputTokens, 16_384)
+  assert.equal(runtime.supportsTools, false)
+
+  const overridden = resolveRuntimeConfig(
+    {
+      provider: 'openai-compatible',
+      model: 'example-pro',
+      models: {
+        'example-pro': {
+          contextWindow: 32_768,
+          maxOutputTokens: 16_384,
+          supportsTools: false,
+        },
+      },
+    },
+    {
+      OPENAI_API_KEY: 'sk-env',
+      OPENAI_BASE_URL: 'https://override.example.com/v1',
+      MINI_CODE_MAX_OUTPUT_TOKENS: '8192',
+      MINI_CODE_SUPPORTS_TOOLS: 'true',
+    },
+  )
+  assert.equal(overridden.baseUrl, 'https://override.example.com/v1')
+  assert.equal(overridden.maxOutputTokens, 8_192)
+  assert.equal(overridden.supportsTools, true)
+})
+
+test('resolveRuntimeConfig keeps anthropic as the default provider and rejects unknown providers', () => {
+  const anthropic = resolveRuntimeConfig(
+    {
+      model: 'claude-sonnet-4-6',
+      env: {
+        ANTHROPIC_API_KEY: 'sk-ant-test',
+      },
+    },
+    {},
+  )
+  assert.equal(anthropic.provider, 'anthropic')
+  assert.equal(anthropic.baseUrl, 'https://api.anthropic.com')
+
+  assert.throws(
+    () =>
+      resolveRuntimeConfig(
+        {
+          provider: 'unknown-provider' as never,
+          model: 'x',
+          env: { OPENAI_API_KEY: 'k' },
+        },
+        {},
+      ),
+    /Unsupported provider/,
+  )
 })
