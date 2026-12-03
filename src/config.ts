@@ -3,10 +3,23 @@ import os from 'node:os'
 import path from 'node:path'
 import { isEnoentError } from './utils/errors.js'
 
+export type ModelProvider = 'anthropic' | 'openai-compatible'
+
+export type ModelCapabilitiesConfig = {
+  contextWindow?: number
+  maxOutputTokens?: number
+  supportsTools?: boolean
+}
+
 export type MiniCodeSettings = {
+  provider?: ModelProvider
+  baseUrl?: string
   env?: Record<string, string | number>
   model?: string
+  contextWindow?: number
   maxOutputTokens?: number
+  supportsTools?: boolean
+  models?: Record<string, ModelCapabilitiesConfig>
   mcpServers?: Record<string, McpServerConfig>
 }
 
@@ -22,11 +35,14 @@ export type McpServerConfig = {
 }
 
 export type RuntimeConfig = {
+  provider?: ModelProvider
   model: string
   baseUrl: string
   authToken?: string
   apiKey?: string
+  contextWindow?: number
   maxOutputTokens?: number
+  supportsTools?: boolean
   mcpServers: Record<string, McpServerConfig>
   sourceSummary: string
 }
@@ -167,6 +183,17 @@ function mergeSettings(
     }
   }
 
+  const mergedModels = {
+    ...(base.models ?? {}),
+  }
+
+  for (const [name, caps] of Object.entries(override.models ?? {})) {
+    mergedModels[name] = {
+      ...(mergedModels[name] ?? {}),
+      ...caps,
+    }
+  }
+
   return {
     ...base,
     ...override,
@@ -174,6 +201,7 @@ function mergeSettings(
       ...(base.env ?? {}),
       ...(override.env ?? {}),
     },
+    ...(Object.keys(mergedModels).length > 0 ? { models: mergedModels } : {}),
     mcpServers: mergedMcpServers,
   }
 }
@@ -214,54 +242,147 @@ export async function saveMiniCodeSettings(
   )
 }
 
-export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
-  const effectiveSettings = await loadEffectiveSettings()
+function parsePositiveInt(value: unknown): number | undefined {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return undefined
+  }
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined
+  }
+  return Math.floor(parsed)
+}
+
+function parseOptionalBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') {
+    return value
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') {
+      return true
+    }
+    if (normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off') {
+      return false
+    }
+  }
+  return undefined
+}
+
+function parseProvider(value: unknown): ModelProvider {
+  const normalized = String(value ?? 'anthropic').trim().toLowerCase()
+  if (normalized === '' || normalized === 'anthropic') {
+    return 'anthropic'
+  }
+  if (normalized === 'openai-compatible') {
+    return 'openai-compatible'
+  }
+  throw new Error(
+    `Unsupported provider "${normalized}". Expected "anthropic" or "openai-compatible".`,
+  )
+}
+
+export function resolveRuntimeConfig(
+  effectiveSettings: MiniCodeSettings,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): RuntimeConfig {
   const env = {
     ...(effectiveSettings.env ?? {}),
-    ...process.env,
+    ...processEnv,
   }
 
+  const provider = parseProvider(
+    processEnv.MINI_CODE_PROVIDER ??
+      effectiveSettings.provider ??
+      env.MINI_CODE_PROVIDER,
+  )
+
   const model =
-    process.env.MINI_CODE_MODEL ||
-    effectiveSettings.model ||
-    String(env.ANTHROPIC_MODEL ?? '').trim()
+    String(processEnv.MINI_CODE_MODEL ?? '').trim() ||
+    String(effectiveSettings.model ?? '').trim() ||
+    String(
+      provider === 'openai-compatible'
+        ? (env.OPENAI_MODEL ?? '')
+        : (env.ANTHROPIC_MODEL ?? ''),
+    ).trim()
 
   const baseUrl =
-    String(env.ANTHROPIC_BASE_URL ?? '').trim() || 'https://api.anthropic.com'
-  const authToken = String(env.ANTHROPIC_AUTH_TOKEN ?? '').trim() || undefined
-  const apiKey = String(env.ANTHROPIC_API_KEY ?? '').trim() || undefined
-  const rawMaxOutputTokens =
-    process.env.MINI_CODE_MAX_OUTPUT_TOKENS ??
-    effectiveSettings.maxOutputTokens ??
-    env.MINI_CODE_MAX_OUTPUT_TOKENS
-  const parsedMaxOutputTokens =
-    rawMaxOutputTokens === undefined ? NaN : Number(rawMaxOutputTokens)
-  const maxOutputTokens =
-    Number.isFinite(parsedMaxOutputTokens) && parsedMaxOutputTokens > 0
-      ? Math.floor(parsedMaxOutputTokens)
-      : undefined
+    provider === 'openai-compatible'
+      ? String(processEnv.OPENAI_BASE_URL ?? '').trim() ||
+        String(effectiveSettings.baseUrl ?? '').trim() ||
+        String(effectiveSettings.env?.OPENAI_BASE_URL ?? '').trim() ||
+        'https://api.openai.com/v1'
+      : String(processEnv.ANTHROPIC_BASE_URL ?? '').trim() ||
+        String(effectiveSettings.baseUrl ?? '').trim() ||
+        String(effectiveSettings.env?.ANTHROPIC_BASE_URL ?? '').trim() ||
+        'https://api.anthropic.com'
+
+  const authToken =
+    String(
+      provider === 'openai-compatible'
+        ? (env.OPENAI_AUTH_TOKEN ?? '')
+        : (env.ANTHROPIC_AUTH_TOKEN ?? ''),
+    ).trim() || undefined
+  const apiKey =
+    String(
+      provider === 'openai-compatible'
+        ? (env.OPENAI_API_KEY ?? '')
+        : (env.ANTHROPIC_API_KEY ?? ''),
+    ).trim() || undefined
+
+  const modelConfig = effectiveSettings.models?.[model]
+  const contextWindow = parsePositiveInt(
+    processEnv.MINI_CODE_CONTEXT_WINDOW ??
+      modelConfig?.contextWindow ??
+      effectiveSettings.contextWindow ??
+      env.MINI_CODE_CONTEXT_WINDOW,
+  )
+  const maxOutputTokens = parsePositiveInt(
+    processEnv.MINI_CODE_MAX_OUTPUT_TOKENS ??
+      modelConfig?.maxOutputTokens ??
+      effectiveSettings.maxOutputTokens ??
+      env.MINI_CODE_MAX_OUTPUT_TOKENS,
+  )
+  const supportsTools = parseOptionalBoolean(
+    processEnv.MINI_CODE_SUPPORTS_TOOLS ??
+      modelConfig?.supportsTools ??
+      effectiveSettings.supportsTools ??
+      env.MINI_CODE_SUPPORTS_TOOLS,
+  )
 
   if (!model) {
     throw new Error(
-      `No model configured. Set ~/.mini-code/settings.json or env.ANTHROPIC_MODEL.`,
+      provider === 'openai-compatible'
+        ? `No model configured. Set ~/.mini-code/settings.json or env.OPENAI_MODEL.`
+        : `No model configured. Set ~/.mini-code/settings.json or env.ANTHROPIC_MODEL.`,
     )
   }
 
   if (!authToken && !apiKey) {
     throw new Error(
-      `No auth configured. Set ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY in ~/.mini-code/settings.json or process env.`,
+      provider === 'openai-compatible'
+        ? `No auth configured. Set OPENAI_API_KEY or OPENAI_AUTH_TOKEN in ~/.mini-code/settings.json or process env.`
+        : `No auth configured. Set ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY in ~/.mini-code/settings.json or process env.`,
     )
   }
 
   return {
+    provider,
     model,
     baseUrl,
     authToken,
     apiKey,
+    contextWindow,
     maxOutputTokens,
+    supportsTools,
     mcpServers: effectiveSettings.mcpServers ?? {},
     sourceSummary: `config: ${MINI_CODE_SETTINGS_PATH} > ${CLAUDE_SETTINGS_PATH}${
-      shouldLoadProjectMcpConfig() ? ' > project .mcp.json' : ''
+      shouldLoadProjectMcpConfig(processEnv) ? ' > project .mcp.json' : ''
     } > process.env`,
   }
+}
+
+export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
+  const effectiveSettings = await loadEffectiveSettings()
+  return resolveRuntimeConfig(effectiveSettings, process.env)
 }

@@ -54,6 +54,7 @@ In other words, MiniCode is a smaller, more controllable terminal coding assista
 - `src/background-tasks.ts`: minimal background shell task registry used by `run_command` and the TUI
 - `src/manage-cli.ts`: manages persisted MCP configs and installed local skills
 - `src/anthropic-adapter.ts`: Anthropic-compatible Messages API adapter with thinking-block preservation across tool-call turns
+- `src/openai-adapter.ts`: OpenAI-compatible Chat Completions SSE adapter with fragmented tool-call assembly, tool-result replay, and explicit context/output/tool-capability enforcement
 - `src/utils/token-estimator.ts`: structured token accounting. Provider-reported usage is the primary source when available; local estimation is reserved for missing usage and for tail messages after the latest provider usage boundary.
 - `src/utils/tool-result-storage.ts`: persists oversized tool results under MiniCode's local data directory, replaces visible context with a preview plus path, and reuses stable replacements across a run.
 - `src/compact/*`: context compression and auto-compact. Includes context collapse projection layer (summarizable-span identification and replacement), deterministic snip compact (safe middle-history removal protecting edits and errors), and structured accounting integration. Auto-compact uses structured accounting totals, and compaction marks retained pre-compact provider usage stale.
