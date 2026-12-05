@@ -1,5 +1,4 @@
-import type { ChatMessage, CompressionResult } from '../types.js'
-import type { ModelAdapter } from '../types.js'
+import { isStateReminder, type ChatMessage, type CompressionResult, type ModelAdapter } from '../types.js'
 import {
   estimateMessagesTokens,
   markProviderUsageStale,
@@ -90,7 +89,8 @@ function messagesToText(messages: ChatMessage[]): string {
   for (const msg of messages) {
     switch (msg.role) {
       case 'user':
-        parts.push(`[User]: ${msg.content}`)
+        if (isStateReminder(msg.internal)) break
+        parts.push(msg.internal ? `[Internal (${msg.internal})]: ${msg.content}` : `[User]: ${msg.content}`)
         break
       case 'assistant':
       case 'assistant_progress':

@@ -1,14 +1,32 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import type { AgentStep, ChatMessage, ModelAdapter } from '../src/types.js'
+import { HttpModelAdapter } from '../src/anthropic-adapter.js'
 import { ModelRequestError } from '../src/utils/errors.js'
 import { requestWithPromptTooLongRecovery } from '../src/prompt-too-long.js'
-import { runAgentTurn, runAgentTurnWithOutcome } from '../src/agent-loop.js'
 import { PlanManager } from '../src/plan/manager.js'
 import { ToolRegistry } from '../src/tool.js'
 import type { PermissionManager } from '../src/permissions.js'
 import { computeContextStats } from '../src/utils/token-estimator.js'
 import { SNIP_COMPACT_THRESHOLD } from '../src/compact/constants.js'
+
+const isolatedHome = await mkdtemp(path.join(os.tmpdir(), 'minicode-ptl-home-'))
+process.env.MINI_CODE_HOME = isolatedHome
+after(() => rm(isolatedHome, { recursive: true, force: true }))
+
+const { runAgentTurn, runAgentTurnWithOutcome } = await import('../src/agent-loop.js')
+const {
+  appendContextCollapseSpan,
+  appendSnipBoundary,
+  clearSession,
+  loadContextCollapseState,
+  loadSession,
+  saveSession,
+} = await import('../src/session.js')
 
 function makeMessages(count: number): ChatMessage[] {
   const messages: ChatMessage[] = [
@@ -192,7 +210,7 @@ describe('requestWithPromptTooLongRecovery', () => {
     assert.equal(persistedSnips, 1)
   })
 
-  it('keeps current plan and runtime context on retries without persisting them', async () => {
+  it('keeps current plan and runtime reminders on retries without mutating persisted system prompt', async () => {
     const plan = new PlanManager('recovery-test')
     const initial = plan.update([{ title: 'First plan', status: 'pending' }])
     let calls = 0
@@ -202,8 +220,10 @@ describe('requestWithPromptTooLongRecovery', () => {
           calls += 1
           const system = request.find(message => message.role === 'system')
           assert.ok(system?.role === 'system')
-          assert.ok(system.content.includes(`runtime-${calls}`))
-          assert.ok(system.content.includes(calls === 1 ? 'First plan' : 'Updated plan'))
+          assert.ok(!system.content.includes('First plan') && !system.content.includes('Updated plan'))
+          const reminders = request.filter(message => message.role === 'user' && message.internal)
+          assert.ok(reminders.some(message => message.content.includes(`runtime-${calls}`)))
+          assert.ok(reminders.some(message => message.content.includes(calls === 1 ? 'First plan' : 'Updated plan')))
           if (calls === 1) {
             plan.update([{ id: initial.todos[0]!.id, title: 'Updated plan', status: 'in_progress' }])
             throw new ModelRequestError('prompt is too long', 400)
@@ -212,14 +232,17 @@ describe('requestWithPromptTooLongRecovery', () => {
         },
       },
       tools: new ToolRegistry([]), messages, cwd: process.cwd(), plan,
-      runtimeContext: () => `runtime-${calls + 1}`,
+      runtimeReminder: () => ({ role: 'user', internal: 'goal', content: `<system-reminder>\nruntime-${calls + 1}\n</system-reminder>` }),
       onSnipCompact(snip) {
         assert.deepEqual(snip.messages.filter(message => message.role === 'system'), [messages[0]])
+        assert.ok(!snip.messages.some(message => message.role === 'user' && message.content.includes('First plan')))
       },
     })
     assert.equal(calls, 2)
     assert.equal(result.outcome, 'final')
     assert.deepEqual(result.messages.filter(message => message.role === 'system'), [messages[0]])
+    assert.ok(result.messages.some(message => message.role === 'user' && message.content.includes('Updated plan')))
+    assert.ok(!result.messages.some(message => message.role === 'user' && message.content.includes('First plan')))
   })
 
   it('aborts a recovered request even when the adapter ignores the signal', async () => {
@@ -304,4 +327,121 @@ describe('requestWithPromptTooLongRecovery', () => {
     )
     assert.equal(seen.length, 1, 'no retry when nothing can be freed')
   })
+
+  for (const backend of [
+    { name: 'Anthropic Messages', baseUrl: 'https://claude-ptl.test', chat: false },
+    { name: 'Chat Completions', baseUrl: 'https://chat-ptl.test/v1/chat/completions', chat: true },
+  ]) {
+    it(`recovers below threshold via HTTP 400 and keeps collapse summary unique across resume (${backend.name})`, async t => {
+      const sessionCwd = path.join(os.tmpdir(), 'minicode-ptl-http-resume-test')
+      const sessionId = randomUUID()
+      t.after(() => clearSession(sessionCwd, sessionId))
+
+      const raw = makeMessages(7)
+      const initialStats = computeContextStats(raw, 'claude-sonnet-4-6')
+      assert.ok(
+        initialStats.utilization < SNIP_COMPACT_THRESHOLD,
+        `expected utilization below threshold, got ${initialStats.utilization}`,
+      )
+
+      await saveSession(sessionCwd, sessionId, raw)
+      const persisted = await loadSession(sessionCwd, sessionId)
+      assert.ok(persisted)
+      const hydrated: ChatMessage[] = [raw[0]!, ...persisted]
+      const startMessageId = hydrated[1]!.id!
+      const endMessageId = hydrated[2]!.id!
+      const summaryMarker = 'UNIQUE_COLLAPSE_SUMMARY_MARKER'
+
+      await appendContextCollapseSpan(sessionCwd, sessionId, {
+        id: 'collapse-span-1',
+        startMessageId,
+        endMessageId,
+        messageIds: [startMessageId, endMessageId],
+        summary: summaryMarker,
+        tokensBefore: 4000,
+        tokensAfter: 120,
+        createdAt: Date.now(),
+        status: 'committed',
+        reason: 'context_pressure',
+      })
+
+      const collapseState = await loadContextCollapseState(sessionCwd, sessionId)
+      assert.ok(collapseState && collapseState.spans.length === 1)
+
+      const bodies: string[] = []
+      let attempts = 0
+      t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => {
+        attempts += 1
+        bodies.push(String(init.body))
+        if (attempts === 1) {
+          return Response.json(
+            { error: { message: 'prompt is too long: 210000 tokens > 200000 maximum' } },
+            { status: 400 },
+          )
+        }
+        return Response.json(
+          backend.chat
+            ? { choices: [{ message: { role: 'assistant', content: '<final>recovered</final>' } }] }
+            : { content: [{ type: 'text', text: '<final>recovered</final>' }], stop_reason: 'end_turn' },
+        )
+      })
+
+      const tools = new ToolRegistry([])
+      const model = new HttpModelAdapter(tools, async () => ({
+        baseUrl: backend.baseUrl,
+        model: 'claude-sonnet-4-6',
+        apiKey: 'fixture',
+        mcpServers: {},
+        sourceSummary: 'test',
+      }))
+
+      let alreadySavedCount = hydrated.length - 1
+      let snipCount = 0
+      const turn1 = await runAgentTurnWithOutcome({
+        model,
+        tools,
+        messages: hydrated,
+        cwd: sessionCwd,
+        modelName: 'claude-sonnet-4-6',
+        contextCollapseState: collapseState,
+        async onSnipCompact(snip) {
+          snipCount += 1
+          if (snip.boundaryMessage?.role === 'snip_boundary') {
+            await appendSnipBoundary(sessionCwd, sessionId, snip.boundaryMessage)
+          }
+          alreadySavedCount = 0
+        },
+      })
+
+      assert.equal(turn1.outcome, 'final')
+      assert.equal(snipCount, 1)
+      assert.equal(bodies.length, 2)
+      assert.ok(bodies[1]!.length < bodies[0]!.length, 'retry payload must shrink after 400 recovery')
+      assert.equal(bodies[1]!.split(summaryMarker).length - 1, 1)
+
+      // Persist recovered transcript just like tty-app, then simulate restart + /resume.
+      await saveSession(sessionCwd, sessionId, turn1.messages, alreadySavedCount)
+      const resumedMessages = await loadSession(sessionCwd, sessionId)
+      const resumedCollapse = await loadContextCollapseState(sessionCwd, sessionId)
+      assert.ok(resumedMessages)
+      assert.ok(resumedCollapse && resumedCollapse.spans.length === 1)
+
+      const turn2 = await runAgentTurnWithOutcome({
+        model,
+        tools,
+        messages: [raw[0]!, ...resumedMessages, { role: 'user', content: 'Continue after resume' }],
+        cwd: sessionCwd,
+        modelName: 'claude-sonnet-4-6',
+        contextCollapseState: resumedCollapse,
+      })
+
+      assert.equal(turn2.outcome, 'final')
+      assert.equal(bodies.length, 3)
+      assert.equal(
+        bodies[2]!.split(summaryMarker).length - 1,
+        1,
+        'collapse summary must appear exactly once after restart and resume',
+      )
+    })
+  }
 })

@@ -19,7 +19,7 @@ import {
 } from './compact/context-collapse.js'
 import { abortable, throwIfAborted } from './abort.js'
 import type { PlanManager } from './plan/manager.js'
-import { withPlanContext } from './plan/context.js'
+import { nextPlanReminder, PLAN_INSTRUCTIONS } from './plan/context.js'
 import { withRuntimeContext } from './runtime/context.js'
 import {
   snipCompactConversation,
@@ -141,7 +141,7 @@ export type AgentTurnArgs = {
   sessionId?: string
   signal?: AbortSignal
   plan?: PlanManager
-  runtimeContext?: () => string
+  runtimeReminder?: (messages: ChatMessage[]) => ChatMessage | undefined
   stopOnFatalToolError?: boolean
 }
 
@@ -195,13 +195,14 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
     ]
   }
 
-  const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined) => {
+  const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined, origin?: string) => {
     if (!blocks || blocks.length === 0) return
     messages = [
       ...messages,
       {
         role: 'assistant_thinking',
         blocks,
+        ...(origin ? { origin } : {}),
       },
     ]
   }
@@ -275,14 +276,26 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
       }
 
       throwIfAborted(args.signal)
+      let sentReminders: ChatMessage[] = []
       const requestResult = await requestWithPromptTooLongRecovery({
         model: {
           next(requestMessages, options) {
+            const extraReminders: ChatMessage[] = []
             if (args.plan) {
-              requestMessages = withPlanContext(requestMessages, args.plan.getSnapshot())
+              const reminder = nextPlanReminder(requestMessages, args.plan.getSnapshot())
+              if (reminder) {
+                requestMessages = [...requestMessages, reminder]
+                extraReminders.push(reminder)
+              }
             }
-            if (args.runtimeContext) {
-              requestMessages = withRuntimeContext(requestMessages, args.runtimeContext())
+            const runtimeReminder = args.runtimeReminder?.(requestMessages)
+            if (runtimeReminder) {
+              requestMessages = [...requestMessages, runtimeReminder]
+              extraReminders.push(runtimeReminder)
+            }
+            sentReminders = extraReminders
+            if (args.plan) {
+              requestMessages = withRuntimeContext(requestMessages, PLAN_INSTRUCTIONS)
             }
             if (modelName) args.onContextStats?.(computeContextStats(requestMessages, modelName))
             return model.next(requestMessages, options)
@@ -304,6 +317,10 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
           args.onContextStats?.(latestStats)
         },
       })
+      if (sentReminders.length > 0) {
+        messages = [...messages, ...sentReminders]
+        modelMessages = [...modelMessages, ...sentReminders]
+      }
       const next = requestResult.step
       throwIfAborted(args.signal)
 
@@ -318,7 +335,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
           })
         ) {
           args.onProgressMessage?.(next.content)
-          appendThinkingBlocks(next.thinkingBlocks)
+          appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
           messages = [
             ...messages,
             { role: 'assistant_progress', content: next.content },
@@ -383,7 +400,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
               : `模型返回空响应，已停止当前回合。请重试，或要求模型继续。${diagnosticsSuffix}`
 
           args.onAssistantMessage?.(fallbackContent, { final: true })
-          appendThinkingBlocks(next.thinkingBlocks)
+          appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
           messages = [
             ...messages,
             {
@@ -398,7 +415,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
           role: 'assistant',
           content: next.content,
         }
-        appendThinkingBlocks(next.thinkingBlocks)
+        appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
         const withAssistant: ChatMessage[] = [
           ...messages,
           withProviderUsage(assistantMessage, next.usage),
@@ -412,7 +429,7 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
         return finish('final')
       }
 
-      appendThinkingBlocks(next.thinkingBlocks)
+      appendThinkingBlocks(next.thinkingBlocks, next.thinkingOrigin)
 
       if (next.content) {
         if (next.contentKind === 'progress') {
@@ -421,9 +438,11 @@ export async function runAgentTurnWithOutcome(args: AgentTurnArgs): Promise<Agen
             ...messages,
             withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage),
           ]
-          pushContinuationPrompt(
-            'Continue immediately from your <progress> update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.',
-          )
+          if (!next.calls.length) {
+            pushContinuationPrompt(
+              'Continue immediately from your <progress> update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.',
+            )
+          }
         } else {
           args.onAssistantMessage?.(
             next.content,

@@ -1,5 +1,6 @@
 export type ProviderUsage = {
   inputTokens: number
+  cachedInputTokens?: number
   outputTokens: number
   totalTokens: number
   source: string
@@ -20,10 +21,16 @@ export type MessageIdentity = {
   id?: string
 }
 
+export type InternalMessageKind = 'goal' | 'loop' | 'continuation' | 'plan' | 'goal_reminder' | 'loop_reminder'
+
+export function isStateReminder(kind?: InternalMessageKind): boolean {
+  return kind === 'plan' || kind === 'goal_reminder' || kind === 'loop_reminder'
+}
+
 export type ChatMessage =
   | ({ role: 'system'; content: string } & MessageIdentity)
-  | ({ role: 'user'; content: string; internal?: 'goal' | 'loop' | 'continuation' } & MessageIdentity)
-  | ({ role: 'assistant_thinking'; blocks: ProviderThinkingBlock[] } & MessageIdentity)
+  | ({ role: 'user'; content: string; internal?: InternalMessageKind } & MessageIdentity)
+  | ({ role: 'assistant_thinking'; blocks: ProviderThinkingBlock[]; origin?: string } & MessageIdentity)
   | ({ role: 'assistant'; content: string } & ProviderUsageMetadata & MessageIdentity)
   | ({ role: 'assistant_progress'; content: string } & ProviderUsageMetadata & MessageIdentity)
   | ({
@@ -81,6 +88,7 @@ export type AgentStep =
       content: string
       kind?: 'final' | 'progress'
       thinkingBlocks?: ProviderThinkingBlock[]
+      thinkingOrigin?: string
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
     }
@@ -90,6 +98,7 @@ export type AgentStep =
       content?: string
       contentKind?: 'progress'
       thinkingBlocks?: ProviderThinkingBlock[]
+      thinkingOrigin?: string
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
     }

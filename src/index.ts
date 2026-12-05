@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import readline from 'node:readline'
 import process from 'node:process'
-import { AnthropicModelAdapter } from './anthropic-adapter.js'
+import { HttpModelAdapter } from './anthropic-adapter.js'
 import {
   completeSlashCommand,
   findMatchingSlashCommands,
@@ -92,7 +92,7 @@ async function main(): Promise<void> {
   const model =
     process.env.MINI_CODE_MODEL_MODE === 'mock'
       ? new MockModelAdapter()
-      : new AnthropicModelAdapter(tools, loadRuntimeConfig)
+      : new HttpModelAdapter(tools, loadRuntimeConfig)
   const subAgents = new SubAgentManager({
     model,
     tools: tools.subset(SUB_AGENT_TOOL_NAMES),
@@ -183,7 +183,7 @@ async function main(): Promise<void> {
         try {
           const result = await runAgentTurnWithOutcome({
             model, tools: execution.toolsFor(request.mode), plan, messages, cwd, permissions,
-            runtimeContext: () => execution.contextFor(request.mode),
+            runtimeReminder: messages => execution.reminderFor(request.mode, messages),
             signal: request.signal, maxSteps: request.mode ? 50 : undefined,
             stopOnFatalToolError: !!request.mode,
             modelName: runtime?.model ?? '', contentReplacementState, contextCollapseState,
