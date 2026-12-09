@@ -50,6 +50,12 @@ describe('getModelContextWindow', () => {
     assert.equal(result.effectiveInput, 1_000_000 - 16_000)
   })
 
+  it('reserves output space within the MiniMax-M4 context window', () => {
+    const result = getModelContextWindow('MiniMax-M4')
+    assert.equal(result.contextWindow, 1_000_000)
+    assert.equal(result.effectiveInput, 984_000)
+  })
+
   it('returns MiniMax-M2.7 window', () => {
     const result = getModelContextWindow('MiniMax-M2.7')
     assert.equal(result.contextWindow, 204_800)
