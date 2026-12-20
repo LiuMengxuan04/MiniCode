@@ -253,3 +253,7 @@ npm test
 ```
 
 MiniCode is intentionally small and pragmatic. The goal is to keep the architecture understandable, hackable, and easy to extend.
+
+## License
+
+**License:** [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE) for material covered by the new grant. [Existing MIT grants and notices](LICENSE-MIT) are preserved.
