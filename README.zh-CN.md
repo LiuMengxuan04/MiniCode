@@ -254,3 +254,7 @@ npm test
 ```
 
 MiniCode 有意保持小而实用。目标是让整体架构足够清晰、易改造、易扩展。
+
+## 许可证
+
+**许可证：** 新授权覆盖的内容采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)，[既有 MIT 授权与版权声明](LICENSE-MIT) 继续有效。
