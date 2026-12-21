@@ -382,6 +382,28 @@ async function writeProtocolCache(cache: ProtocolCache): Promise<void> {
   await writeFile(MCP_PROTOCOL_CACHE_PATH, `${JSON.stringify(cache, null, 2)}\n`, 'utf8')
 }
 
+// tools/resources/prompts lists are paginated: follow nextCursor until the
+// server stops returning one, otherwise items past the first page vanish
+async function listAllPages<T>(
+  key: string,
+  fetchPage: (cursor?: string) => Promise<unknown>,
+): Promise<T[]> {
+  const items: T[] = []
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  do {
+    const page = (await fetchPage(cursor)) as {
+      nextCursor?: unknown
+    } & Record<string, unknown>
+    items.push(...((page[key] as T[] | undefined) ?? []))
+    const next = typeof page.nextCursor === 'string' ? page.nextCursor : undefined
+    // a server that repeats a cursor would loop forever
+    cursor = next && !seen.has(next) ? next : undefined
+    if (cursor) seen.add(cursor)
+  } while (cursor)
+  return items
+}
+
 class StdioMcpClient {
   private process: ChildProcessWithoutNullStreams | null = null
   private nextId = 1
@@ -580,17 +602,15 @@ class StdioMcpClient {
   }
 
   async listTools(): Promise<McpToolDescriptor[]> {
-    const result = (await this.request('tools/list', {})) as {
-      tools?: McpToolDescriptor[]
-    }
-    return result.tools ?? []
+    return listAllPages<McpToolDescriptor>('tools', cursor =>
+      this.request('tools/list', cursor ? { cursor } : {}),
+    )
   }
 
   async listResources(): Promise<McpResourceDescriptor[]> {
-    const result = (await this.request('resources/list', {}, 3000)) as {
-      resources?: McpResourceDescriptor[]
-    }
-    return result.resources ?? []
+    return listAllPages<McpResourceDescriptor>('resources', cursor =>
+      this.request('resources/list', cursor ? { cursor } : {}, 3000),
+    )
   }
 
   async readResource(uri: string): Promise<ToolResult> {
@@ -599,10 +619,9 @@ class StdioMcpClient {
   }
 
   async listPrompts(): Promise<McpPromptDescriptor[]> {
-    const result = (await this.request('prompts/list', {}, 3000)) as {
-      prompts?: McpPromptDescriptor[]
-    }
-    return result.prompts ?? []
+    return listAllPages<McpPromptDescriptor>('prompts', cursor =>
+      this.request('prompts/list', cursor ? { cursor } : {}, 3000),
+    )
   }
 
   async getPrompt(
@@ -825,17 +844,15 @@ class StreamableHttpMcpClient {
   }
 
   async listTools(): Promise<McpToolDescriptor[]> {
-    const result = (await this.request('tools/list', {})) as {
-      tools?: McpToolDescriptor[]
-    }
-    return result.tools ?? []
+    return listAllPages<McpToolDescriptor>('tools', cursor =>
+      this.request('tools/list', cursor ? { cursor } : {}),
+    )
   }
 
   async listResources(): Promise<McpResourceDescriptor[]> {
-    const result = (await this.request('resources/list', {}, 3000)) as {
-      resources?: McpResourceDescriptor[]
-    }
-    return result.resources ?? []
+    return listAllPages<McpResourceDescriptor>('resources', cursor =>
+      this.request('resources/list', cursor ? { cursor } : {}, 3000),
+    )
   }
 
   async readResource(uri: string): Promise<ToolResult> {
@@ -844,10 +861,9 @@ class StreamableHttpMcpClient {
   }
 
   async listPrompts(): Promise<McpPromptDescriptor[]> {
-    const result = (await this.request('prompts/list', {}, 3000)) as {
-      prompts?: McpPromptDescriptor[]
-    }
-    return result.prompts ?? []
+    return listAllPages<McpPromptDescriptor>('prompts', cursor =>
+      this.request('prompts/list', cursor ? { cursor } : {}, 3000),
+    )
   }
 
   async getPrompt(name: string, args?: Record<string, string>): Promise<ToolResult> {
