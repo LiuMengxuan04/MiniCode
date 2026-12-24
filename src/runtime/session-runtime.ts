@@ -8,6 +8,7 @@ import { createGoalTools } from '../tools/goal.js'
 import { ToolRegistry } from '../tool.js'
 import type { AgentTurnResult, ChatMessage } from '../types.js'
 import { TurnRunner, type TurnRequest } from './turn-runner.js'
+import { getRuntimeContext } from './context.js'
 
 export class SessionRuntime {
   readonly turns = new TurnRunner()
@@ -43,8 +44,8 @@ export class SessionRuntime {
       : this.options.tools
   }
 
-  contextFor(_mode?: TurnRequest['mode']): string {
-    return ''
+  async contextFor(_mode?: TurnRequest['mode']): string {
+    return await getRuntimeContext()
   }
 
   reminderFor(mode: TurnRequest['mode'], messages: ChatMessage[]): ChatMessage | undefined {
