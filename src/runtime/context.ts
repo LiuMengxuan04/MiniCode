@@ -1,4 +1,13 @@
 import type { ChatMessage } from '../types.js'
+import { loadMemory } from '../memory.js'
+
+export async function getRuntimeContext(cwd?: string): Promise<string> {
+  try {
+    return await loadMemory(cwd)
+  } catch {
+    return ''
+  }
+}
 
 export function withRuntimeContext(messages: ChatMessage[], context: string): ChatMessage[] {
   if (!context.trim()) return messages

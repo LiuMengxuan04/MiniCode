@@ -341,6 +341,8 @@ describe('memory report', () => {
   })
 })
 
+import { getRuntimeContext, withRuntimeContext } from '../src/runtime/context.js'
+
 describe('loadMemory', () => {
   test('returns empty string when no files exist', async () => {
     const dir = makeTempDir()
@@ -399,6 +401,27 @@ describe('loadMemory', () => {
     try {
       const result = await loadTestMemory(dir)
       assert.equal(result, '')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('integrates with runtime context injection', async () => {
+    const dir = makeTempDir()
+    try {
+      write(dir, 'MINI.md', 'runtime workspace instructions')
+      const originalCwd = process.cwd()
+      process.chdir(dir)
+      try {
+        const context = await getRuntimeContext(dir)
+        assert.ok(context.includes('runtime workspace instructions'))
+        const messages = withRuntimeContext([{ role: 'system', content: 'Base system' }], context)
+        assert.equal(messages.length, 1)
+        assert.ok(messages[0].content.includes('Base system'))
+        assert.ok(messages[0].content.includes('runtime workspace instructions'))
+      } finally {
+        process.chdir(originalCwd)
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
